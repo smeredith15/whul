@@ -127,6 +127,11 @@ class Client:
     sent: int = 0
     failed_in_a_row: int = 0
     last: float = 0.0
+    #: What the last failed request got back, for the message that reports
+    #: the walk stopping. "Stopped answering" alone sent the December 2026
+    #: outage into a week of guessing: it failed in a second and a half, so
+    #: FotMob was answering -- with something other than the data.
+    last_failure: str = ""
 
     def __post_init__(self):
         self.session.headers.update(HEADERS)
@@ -150,15 +155,23 @@ class Client:
             try:
                 response = self.session.get(f"{BASE}{path}", params=params,
                                             timeout=TIMEOUT)
-            except requests.RequestException:
+            except requests.RequestException as exc:
+                self.last_failure = f"{type(exc).__name__} on {path}"
                 continue
             if response.status_code == 429 or response.status_code >= 500:
+                self.last_failure = f"HTTP {response.status_code} on {path}"
                 continue
             if not response.ok:
+                self.last_failure = (f"HTTP {response.status_code} on {path}: "
+                                     f"{response.text[:120]!r}")
                 break
             try:
                 body = response.json()
             except ValueError:
+                self.last_failure = (
+                    f"not JSON from {path} "
+                    f"({response.headers.get('content-type', '?')}): "
+                    f"{response.text[:120]!r}")
                 break
             self.failed_in_a_row = 0
             return body

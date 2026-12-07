@@ -1065,7 +1065,8 @@ def _fotmob_players(only: tuple[str, ...] = (), live: bool = False):
                 raise RuntimeError(
                     f"FotMob stopped answering after {client.sent} request(s), "
                     f"{found.matches} match(es) read between {start} and {end}; "
-                    f"nothing is scored from a partial walk")
+                    f"nothing is scored from a partial walk. Last answer: "
+                    f"{client.last_failure or 'none recorded'}")
         for said in problems:
             FINDINGS.append(f"FotMob: {said}; they are read on the next run")
         # What each competition was taken to be, so one filed wrongly is seen
