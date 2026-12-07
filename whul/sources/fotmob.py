@@ -40,6 +40,8 @@ import requests
 BASE = "https://www.fotmob.com/api/data"
 #: A match's public page: what any browser is served, without signing in.
 MATCH_PAGE = "https://www.fotmob.com/match/{match_id}"
+#: A competition's public fixtures page for one season: every match of it.
+LEAGUE_PAGE = "https://www.fotmob.com/leagues/{id}/matches/{slug}?season={season}"
 CACHE = Path("data/cache/fotmob")
 TIMEOUT = 30
 #: Between requests that go out. FotMob publishes no limit; this is a
@@ -138,6 +140,11 @@ class Client:
     #: refuses anyone not signed in to FotMob's own app; every match is then
     #: read from its public page instead, and the API is not asked again.
     api_locked: bool = False
+    #: The same for the day lists (``/matches``), which went the same way a
+    #: week later. The days are then read off each competition's season page.
+    days_locked: bool = False
+    #: Each competition-season's matches, read once a run from its page.
+    seasons_read: dict = field(default_factory=dict)
     #: What the last failed request got back, for the message that reports
     #: the walk stopping. "Stopped answering" alone sent the December 2026
     #: outage into a week of guessing: it failed in a second and a half, so
@@ -268,10 +275,18 @@ def day_matches(client: Client, day: date, keys: tuple[str, ...],
     path = (cache / "days" / f"{day:%Y%m%d}.json") if cache else None
     if path is not None and path.exists():
         body = json.loads(path.read_text())
+    elif client.days_locked:
+        return _day_from_season_pages(client, day, keys)
     else:
         body = client.get("/matches", date=day.strftime("%Y%m%d"))
         if body is None:
-            return None
+            if not client.last_failure.startswith("HTTP 401"):
+                return None
+            # Refused for want of a sign-in: the day is read off the season
+            # pages from here on, and this refusal does not count.
+            client.days_locked = True
+            client.failed_in_a_row = max(0, client.failed_in_a_row - 1)
+            return _day_from_season_pages(client, day, keys)
         settled = today is not None and (today - day).days >= SETTLED_AFTER_DAYS
         if path is not None and settled:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +306,81 @@ def day_matches(client: Client, day: date, keys: tuple[str, ...],
 
 #: The keys that are leagues rather than cups.
 LEAGUES = {"epl", "laliga", "seriea", "bundesliga", "ligue1", "mls", "nwsl"}
+
+
+def _starting_year(key: str, day: date) -> int:
+    """The year the season a day belongs to began in, as FotMob labels it."""
+    if key in CALENDAR_YEAR:
+        return day.year
+    return day.year if day.month >= 7 else day.year - 1
+
+
+def matches_from_page(html: str) -> list[dict] | None:
+    """A season page's match list, or None where the page carries none.
+
+    Found by shape -- the first ``allMatches`` list of matches -- as the match
+    page's details are, and for the same reason.
+    """
+    found = _NEXT_DATA.search(html or "")
+    if not found:
+        return None
+    try:
+        stack = [json.loads(found.group(1))]
+    except ValueError:
+        return None
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            listed = node.get("allMatches")
+            if isinstance(listed, list) and listed and isinstance(listed[0], dict) \
+                    and "id" in listed[0]:
+                return listed
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
+
+
+def season_page(client: Client, key: str, start_year: int) -> list[dict] | None:
+    """Every match of one competition-season, from its public fixtures page,
+    read once a run."""
+    if (key, start_year) in client.seasons_read:
+        return client.seasons_read[(key, start_year)]
+    comp_id, _, name = COMPETITIONS[key]
+    url = LEAGUE_PAGE.format(id=comp_id, slug=_plain(name).replace(" ", "-"),
+                             season=season_label(key, start_year).replace("/", "-"))
+    html = client.page(url)
+    found = matches_from_page(html) if html is not None else None
+    if html is not None and found is None:
+        client.failed_in_a_row += 1
+        client.last_failure = f"the {key} season page carried no matches ({len(html):,} bytes)"
+    if found is not None:
+        # What the run prints as each key's competition, as the day lists did.
+        MATCHED.setdefault(key, set()).add(
+            f"{name} [season page {season_label(key, start_year)}, {comp_id}]")
+    client.seasons_read[(key, start_year)] = found
+    return found
+
+
+def _day_from_season_pages(client: Client, day: date, keys) -> list[dict] | None:
+    """A day's matches in the competitions named, off their season pages.
+
+    A league's play-off rounds are filed under the league here, where the day
+    list filed them apart by the name of the competition heading them. That
+    matters for MLS and the NWSL, whose play-offs fall after the league year,
+    and for the odd Serie A relegation play-off.
+    """
+    out, unread = [], 0
+    for key in keys:
+        found = season_page(client, key, _starting_year(key, day))
+        if found is None:
+            unread += 1
+            continue
+        out += [_listed(m, key) for m in found
+                if str((m.get("status") or {}).get("utcTime") or m.get("time") or "")[:10]
+                == day.isoformat()]
+    # A day none of whose competitions could be read is unread, not empty.
+    return None if keys and unread == len(keys) else out
 
 
 def _is_playoff(league: dict) -> bool:
@@ -314,8 +404,14 @@ def season_matches(client: Client, key: str, season: int,
     walk through the days between ``start`` and ``end``, one request a day --
     slower, but built only on the day list, which every probe has read.
     """
-    body = client.get("/leagues", id=COMPETITIONS[key][0], season=season_label(key, season))
+    body = (None if client.days_locked else
+            client.get("/leagues", id=COMPETITIONS[key][0], season=season_label(key, season)))
     found = _all_matches(body)
+    if not found and (client.days_locked or client.last_failure.startswith("HTTP 401")):
+        if not client.days_locked:
+            client.failed_in_a_row = max(0, client.failed_in_a_row - 1)
+        client.days_locked = True
+        found = season_page(client, key, season)
     if found:
         return [_listed(m, key) for m in found]
     if start is None or end is None:
