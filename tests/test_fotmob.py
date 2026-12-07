@@ -5,6 +5,7 @@ down to the sections the reader uses (``tests/data/fotmob``).
 """
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -520,3 +521,60 @@ def test_an_api_failure_that_is_not_a_refusal_does_not_turn_to_the_page():
     client.session.get = answer
     assert fotmob.match_details(client, "1") is None
     assert not client.api_locked and len(asked) == 1
+
+
+def _season_page(matches: list[dict]) -> str:
+    data = {"props": {"pageProps": {"details": {"id": 47},
+                                    "fixtures": {"allMatches": matches}}}}
+    return ("<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">"
+            f"{json.dumps(data)}</script></body></html>")
+
+
+def test_refused_day_lists_are_read_off_each_competitions_season_page(tmp_path):
+    """A week after the match details, /matches went the same way. Every
+    competition's season page lists its matches, so the day is read off them:
+    one page a competition a run, however many days the walk covers."""
+    details = json.loads(next(DATA.glob("epl-*.json")).read_text())
+    season = [
+        {"id": "4506312", "home": {"name": "Arsenal"}, "away": {"name": "Chelsea"},
+         "status": {"utcTime": "2026-12-05T15:00:00Z", "finished": True}},
+        {"id": "999", "home": {"name": "Spurs"}, "away": {"name": "Fulham"},
+         "status": {"utcTime": "2026-12-06T15:00:00Z", "finished": True}},
+        {"id": "1000", "home": {"name": "Leeds"}, "away": {"name": "Everton"},
+         "status": {"utcTime": "2026-12-20T15:00:00Z", "finished": False}},
+    ]
+    asked = []
+
+    def answer(url, params=None, timeout=None, headers=None):
+        asked.append(url)
+        if "/api/" in url:
+            return _Answer(401, "", "application/json")
+        if "/leagues/47/" in url:
+            return _Answer(200, _season_page(season))
+        return _Answer(200, _page_for(details))
+
+    client = fotmob.Client(pause=0, waits=(), give_up_after=3)
+    client.session.get = answer
+    first = fotmob.day_matches(client, date(2026, 12, 5), ("epl",))
+    assert [m["match_id"] for m in first] == ["4506312"] and first[0]["finished"]
+    assert client.days_locked and not client.stopped
+    second = fotmob.day_matches(client, date(2026, 12, 6), ("epl",))
+    assert [m["match_id"] for m in second] == ["999"]
+    pages = [u for u in asked if "/leagues/" in u]
+    assert pages == [fotmob.LEAGUE_PAGE.format(id=47, slug="premier-league",
+                                               season="2026-2027")]
+
+    # And a whole walk, day lists and match details both off the public pages.
+    asked.clear()
+    found = fotmob.walk(client, date(2026, 12, 5), date(2026, 12, 5), ("epl",),
+                        date(2026, 12, 7), cache=tmp_path)
+    assert found.matches == 1 and not found.stopped and found.lines
+    # The day list is not asked of the API again; the details are, once.
+    assert not any("/api/data/matches" in u for u in asked)
+    assert client.api_locked
+
+
+def test_a_season_of_a_calendar_year_league_is_its_own_year():
+    assert fotmob._starting_year("mls", date(2027, 3, 1)) == 2027
+    assert fotmob._starting_year("epl", date(2027, 3, 1)) == 2026
+    assert fotmob._starting_year("epl", date(2026, 8, 20)) == 2026
