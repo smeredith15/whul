@@ -574,9 +574,11 @@ def _fotmob_walker(start: date, end: date, keys: tuple[str, ...]) -> list[dict]:
     from whul import clock
     from whul.sources import fotmob
 
-    found = fotmob.walk(fotmob.Client(), start, end, keys, clock.today())
+    client = fotmob.Client()
+    found = fotmob.walk(client, start, end, keys, clock.today())
     if found.stopped:
-        raise RuntimeError(f"FotMob stopped answering ({found.matches} match(es) read)")
+        raise RuntimeError(f"FotMob stopped answering ({found.matches} match(es) read); "
+                           f"last answer: {client.last_failure or 'none recorded'}")
     return found.lines
 
 

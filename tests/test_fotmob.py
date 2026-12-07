@@ -180,6 +180,31 @@ def test_a_client_stops_after_failures_in_a_row():
     assert client.stopped and client.sent == 3
 
 
+class _Answer:
+    def __init__(self, status, text, content_type="text/html"):
+        self.status_code, self.text = status, text
+        self.ok = 200 <= status < 300
+        self.headers = {"content-type": content_type}
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def test_a_stopped_walk_says_what_fotmob_answered():
+    """December 2026: the walk stopped in a second and a half and the run said
+    only that FotMob had stopped answering. It had answered -- with a refusal."""
+    client = fotmob.Client(pause=0, waits=(), give_up_after=2)
+    client.session.get = lambda *a, **k: _Answer(403, "Forbidden: signature required")
+    assert client.get("/matches", date="20261201") is None
+    assert client.last_failure.startswith("HTTP 403 on /matches")
+    assert "signature required" in client.last_failure
+
+    client.session.get = lambda *a, **k: _Answer(200, "<html>challenge</html>")
+    assert client.get("/matchDetails", matchId="1") is None
+    assert client.last_failure.startswith("not JSON from /matchDetails (text/html)")
+    assert client.stopped
+
+
 def test_a_match_still_being_played_is_neither_read_nor_kept(tmp_path):
     """Kept only once it is over: a lineup read at half time would be stored
     as the match and never asked about again."""
