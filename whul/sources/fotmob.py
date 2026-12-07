@@ -38,6 +38,8 @@ from pathlib import Path
 import requests
 
 BASE = "https://www.fotmob.com/api/data"
+#: A match's public page: what any browser is served, without signing in.
+MATCH_PAGE = "https://www.fotmob.com/match/{match_id}"
 CACHE = Path("data/cache/fotmob")
 TIMEOUT = 30
 #: Between requests that go out. FotMob publishes no limit; this is a
@@ -46,6 +48,11 @@ REQUEST_PAUSE = 1.0
 #: Waits before each retry of a request that failed for a reason worth
 #: retrying (a timeout, a 429, a 5xx). A 4xx other than 429 is not retried.
 RETRY_WAITS = (2, 4, 8)
+#: For a page rather than the API: what a browser asks a site for.
+PAGE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
@@ -127,6 +134,10 @@ class Client:
     sent: int = 0
     failed_in_a_row: int = 0
     last: float = 0.0
+    #: Set once the match-details API has answered 401. From December 2026 it
+    #: refuses anyone not signed in to FotMob's own app; every match is then
+    #: read from its public page instead, and the API is not asked again.
+    api_locked: bool = False
     #: What the last failed request got back, for the message that reports
     #: the walk stopping. "Stopped answering" alone sent the December 2026
     #: outage into a week of guessing: it failed in a second and a half, so
@@ -139,6 +150,34 @@ class Client:
     @property
     def stopped(self) -> bool:
         return self.failed_in_a_row >= self.give_up_after
+
+    def page(self, url: str) -> str | None:
+        """A public page's HTML, paced and counted like every other request."""
+        if self.stopped:
+            return None
+        for wait in (0, *self.waits):
+            if wait:
+                time.sleep(wait)
+            gap = self.pause - (time.monotonic() - self.last)
+            if gap > 0:
+                time.sleep(gap)
+            self.last = time.monotonic()
+            self.sent += 1
+            try:
+                response = self.session.get(url, timeout=TIMEOUT, headers=PAGE_HEADERS)
+            except requests.RequestException as exc:
+                self.last_failure = f"{type(exc).__name__} on {url}"
+                continue
+            if response.status_code == 429 or response.status_code >= 500:
+                self.last_failure = f"HTTP {response.status_code} on {url}"
+                continue
+            if not response.ok:
+                self.last_failure = f"HTTP {response.status_code} on {url}"
+                break
+            self.failed_in_a_row = 0
+            return response.text
+        self.failed_in_a_row += 1
+        return None
 
     def get(self, path: str, **params) -> dict | None:
         """The JSON at ``path``, or None once retries are spent."""
@@ -347,7 +386,63 @@ def _all_matches(body) -> list[dict]:
 
 
 def match_details(client: Client, match_id: str) -> dict | None:
-    return client.get("/matchDetails", matchId=match_id)
+    """One match's details: from the API while it answers, from the public
+    match page once it has refused.
+
+    The page is built from the same object the API serves -- ``general``,
+    ``header`` and ``content``, the player lines and the shot map among them
+    -- embedded in the HTML for the browser to draw from. So the lines read
+    off it are the same lines, and nothing about the scoring moves.
+    """
+    if not client.api_locked:
+        body = client.get("/matchDetails", matchId=match_id)
+        if body is not None:
+            return body
+        if not client.last_failure.startswith("HTTP 401"):
+            return None
+        # Refused for want of a sign-in, not broken: the page is asked
+        # instead, and this refusal does not count towards giving up.
+        client.api_locked = True
+        client.failed_in_a_row = max(0, client.failed_in_a_row - 1)
+    html = client.page(MATCH_PAGE.format(match_id=match_id))
+    if html is None:
+        return None
+    details = details_from_page(html)
+    if details is None:
+        client.failed_in_a_row += 1
+        client.last_failure = (f"the page for match {match_id} carried no match data "
+                               f"({len(html):,} bytes)")
+    return details
+
+
+#: The page's embedded data, which the browser draws the match from.
+_NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
+
+
+def details_from_page(html: str) -> dict | None:
+    """The match-details object inside a public match page, or None.
+
+    Found by its shape -- a mapping holding ``general``, ``header`` and
+    ``content`` -- rather than by a path through the page's data, which is a
+    front-end's layout and the part of it most likely to move.
+    """
+    found = _NEXT_DATA.search(html or "")
+    if not found:
+        return None
+    try:
+        data = json.loads(found.group(1))
+    except ValueError:
+        return None
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if {"general", "header", "content"} <= set(node):
+                return node
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
 
 
 def cached_lines(match_id: str, client: Client | None = None,

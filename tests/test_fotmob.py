@@ -462,3 +462,61 @@ def test_two_players_who_share_a_name_are_two_rows():
     rows = soccer.score_match_lines(lines, postseason=False)
     assert sorted(rows["player"]) == ["Danilo", "Danilo (Bologna)"]
     assert rows.set_index("player").loc["Danilo", "matches"] == 2
+
+
+# --- the public match page, once the API wants a sign-in ----------------------
+
+def _page_for(details: dict) -> str:
+    """A match page as FotMob serves it: the details object embedded in the
+    page's data, some way down, for the browser to draw from."""
+    data = {"props": {"pageProps": {"fallback": {}, "matchDetails": details}},
+            "page": "/matches/[...slug]"}
+    return ("<html><head></head><body><div id='__next'></div>"
+            f"<script id=\"__NEXT_DATA__\" type=\"application/json\">{json.dumps(data)}"
+            "</script></body></html>")
+
+
+def test_a_refused_api_is_read_from_the_public_match_page_instead():
+    """December 2026: matchDetails answered 401 to everyone not signed in.
+    The page carries the same object, so the same lines come off it."""
+    details = json.loads(next(DATA.glob("epl-*.json")).read_text())
+    asked = []
+
+    def answer(url, params=None, timeout=None, headers=None):
+        asked.append(url)
+        if "/api/" in url:
+            return _Answer(401, "", "application/json")
+        return _Answer(200, _page_for(details))
+
+    client = fotmob.Client(pause=0, waits=(), give_up_after=3)
+    client.session.get = answer
+    got = fotmob.match_details(client, "4506312")
+    assert got is not None and client.api_locked
+    assert fotmob.match_lines(got) == fotmob.match_lines(details)
+    assert not client.stopped and client.failed_in_a_row == 0
+
+    # The API is not asked again once it has said no.
+    asked.clear()
+    assert fotmob.match_details(client, "4506312") is not None
+    assert asked == [fotmob.MATCH_PAGE.format(match_id="4506312")]
+
+
+def test_a_page_without_the_match_says_so():
+    client = fotmob.Client(pause=0, waits=(), give_up_after=2, api_locked=True)
+    client.session.get = lambda *a, **k: _Answer(200, "<html>consent wall</html>")
+    assert fotmob.match_details(client, "1") is None
+    assert "carried no match data" in client.last_failure
+
+
+def test_an_api_failure_that_is_not_a_refusal_does_not_turn_to_the_page():
+    """A 404 is the API saying the match is gone, not that it wants a sign-in."""
+    asked = []
+
+    def answer(url, params=None, timeout=None, headers=None):
+        asked.append(url)
+        return _Answer(404, "", "application/json")
+
+    client = fotmob.Client(pause=0, waits=(), give_up_after=3)
+    client.session.get = answer
+    assert fotmob.match_details(client, "1") is None
+    assert not client.api_locked and len(asked) == 1
