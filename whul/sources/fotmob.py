@@ -41,6 +41,11 @@ BASE = "https://www.fotmob.com/api/data"
 #: A match's public page: what any browser is served, without signing in.
 MATCH_PAGE = "https://www.fotmob.com/match/{match_id}"
 #: A competition's public fixtures page for one season: every match of it.
+#: What the API says when it turns a reader away rather than fails: 401 from
+#: 1 December 2026, and from about 15 December a 403 carrying Cloudflare's
+#: ``TURNSTILE_SILENT``. Either way the same public pages answer for it.
+REFUSALS = ("HTTP 401", "HTTP 403")
+
 LEAGUE_PAGE = "https://www.fotmob.com/leagues/{id}/matches/{slug}?season={season}"
 CACHE = Path("data/cache/fotmob")
 TIMEOUT = 30
@@ -136,9 +141,11 @@ class Client:
     sent: int = 0
     failed_in_a_row: int = 0
     last: float = 0.0
-    #: Set once the match-details API has answered 401. From December 2026 it
-    #: refuses anyone not signed in to FotMob's own app; every match is then
-    #: read from its public page instead, and the API is not asked again.
+    #: Set once the match-details API has refused (``REFUSALS``). From
+    #: December 2026 it refuses anyone not signed in to FotMob's own app --
+    #: with a 401, and from mid-December with a 403 naming a bot check -- and
+    #: every match is then read from its public page instead, the API not
+    #: asked again.
     api_locked: bool = False
     #: The same for the day lists (``/matches``), which went the same way a
     #: week later. The days are then read off each competition's season page.
@@ -153,6 +160,12 @@ class Client:
 
     def __post_init__(self):
         self.session.headers.update(HEADERS)
+
+    @property
+    def refused(self) -> bool:
+        """Whether the last failure was the API turning us away, which the
+        public pages answer for, rather than the API breaking."""
+        return self.last_failure.startswith(REFUSALS)
 
     @property
     def stopped(self) -> bool:
@@ -179,7 +192,10 @@ class Client:
                 self.last_failure = f"HTTP {response.status_code} on {url}"
                 continue
             if not response.ok:
-                self.last_failure = f"HTTP {response.status_code} on {url}"
+                # A page refused is not worked around: what it said is
+                # reported, and the walk stops as it would for any failure.
+                self.last_failure = (f"HTTP {response.status_code} on {url}: "
+                                     f"{response.text[:120]!r}")
                 break
             self.failed_in_a_row = 0
             return response.text
@@ -280,7 +296,7 @@ def day_matches(client: Client, day: date, keys: tuple[str, ...],
     else:
         body = client.get("/matches", date=day.strftime("%Y%m%d"))
         if body is None:
-            if not client.last_failure.startswith("HTTP 401"):
+            if not client.refused:
                 return None
             # Refused for want of a sign-in: the day is read off the season
             # pages from here on, and this refusal does not count.
@@ -407,7 +423,7 @@ def season_matches(client: Client, key: str, season: int,
     body = (None if client.days_locked else
             client.get("/leagues", id=COMPETITIONS[key][0], season=season_label(key, season)))
     found = _all_matches(body)
-    if not found and (client.days_locked or client.last_failure.startswith("HTTP 401")):
+    if not found and (client.days_locked or client.refused):
         if not client.days_locked:
             client.failed_in_a_row = max(0, client.failed_in_a_row - 1)
         client.days_locked = True
@@ -494,7 +510,7 @@ def match_details(client: Client, match_id: str) -> dict | None:
         body = client.get("/matchDetails", matchId=match_id)
         if body is not None:
             return body
-        if not client.last_failure.startswith("HTTP 401"):
+        if not client.refused:
             return None
         # Refused for want of a sign-in, not broken: the page is asked
         # instead, and this refusal does not count towards giving up.
