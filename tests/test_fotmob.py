@@ -578,3 +578,47 @@ def test_a_season_of_a_calendar_year_league_is_its_own_year():
     assert fotmob._starting_year("mls", date(2027, 3, 1)) == 2027
     assert fotmob._starting_year("epl", date(2027, 3, 1)) == 2026
     assert fotmob._starting_year("epl", date(2026, 8, 20)) == 2026
+
+
+TURNSTILE = '{"code":"TURNSTILE_SILENT"}'
+
+
+def test_a_bot_check_on_the_api_is_read_from_the_public_pages_too(tmp_path):
+    """Mid-December 2026 the API's refusal changed from 401 to a 403 naming
+    Cloudflare's Turnstile. The run took that for the API breaking, never
+    turned to the pages, and stopped after eight requests. It is the same
+    refusal, and the same pages answer for it."""
+    details = json.loads(next(DATA.glob("epl-*.json")).read_text())
+    season = [{"id": "4506312", "home": {"name": "Arsenal"}, "away": {"name": "Chelsea"},
+               "status": {"utcTime": "2026-12-13T15:00:00Z", "finished": True}}]
+    asked = []
+
+    def answer(url, params=None, timeout=None, headers=None):
+        asked.append(url)
+        if "/api/" in url:
+            return _Answer(403, TURNSTILE, "application/json")
+        if "/leagues/47/" in url:
+            return _Answer(200, _season_page(season))
+        return _Answer(200, _page_for(details))
+
+    client = fotmob.Client(pause=0, waits=(), give_up_after=3)
+    client.session.get = answer
+    found = fotmob.walk(client, date(2026, 12, 13), date(2026, 12, 13), ("epl",),
+                        date(2026, 12, 18), cache=tmp_path)
+    assert found.matches == 1 and found.lines and not found.stopped
+    assert client.days_locked and client.api_locked and client.failed_in_a_row == 0
+    # Each API path asked once, then never again.
+    assert sum("/api/" in u for u in asked) == 2
+
+
+def test_a_page_behind_a_bot_check_stops_the_walk_and_says_so():
+    """The public pages are read as any browser reads them. One that answers
+    with a challenge is not worked around: the run stops and names it."""
+    client = fotmob.Client(pause=0, waits=(), give_up_after=2, api_locked=True)
+    client.session.get = lambda *a, **k: _Answer(403, "<html>Just a moment...</html>")
+    assert fotmob.match_details(client, "1") is None
+    assert client.last_failure.startswith(
+        "HTTP 403 on " + fotmob.MATCH_PAGE.format(match_id="1"))
+    assert "Just a moment" in client.last_failure
+    assert fotmob.match_details(client, "2") is None
+    assert client.stopped and client.sent == 2
