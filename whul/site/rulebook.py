@@ -540,6 +540,9 @@ def _ncaaf_teams() -> Rules:
         + [item("Finishing top of the conference in the regular season",
                 ncaa.FB_REG_CHAMP_POOL, " shared among co-champions")],
         [
+            "Conference wins are regular-season conference games and the "
+            "conference championship game; a bowl or playoff game between two "
+            "teams of one conference is not one.",
             "The regular-season title is the best record in regular-season "
             "conference games -- most wins, then fewest losses -- and is paid "
             "once the conference's regular season is over. The conference "
