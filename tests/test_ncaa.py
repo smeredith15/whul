@@ -989,3 +989,30 @@ def test_the_live_scorer_judges_the_title_on_the_conference_and_the_day(monkeypa
     raw = load([2026], ["Miami Hurricanes"])
     assert score(raw, as_of=date(2026, 12, 1)).set_index("team").loc[
         "Miami Hurricanes", "pts_reg_champ"] == 0.0
+
+
+def test_a_bracket_is_not_seen_on_a_day_before_it_was_announced():
+    """A day rewritten later reads today's feed with the future blanked, and
+    the quarterfinal is in it. Before the regular season is over -- the title
+    games included -- there was no bracket to be in."""
+    import pandas as pd
+
+    from whul.scoring.ncaa import score_football
+
+    rows = [
+        _dated(_fb_game("Notre Dame Fighting Irish", "Navy Midshipmen", "18", "151", 35, 10),
+               "2026-11-28"),
+        _dated(_fb_game("Indiana Hoosiers", "Ohio State Buckeyes", "5", "5", 0, 0,
+                        notes="Big Ten Championship"), "2026-12-05", played=False),
+        _dated(_fb_game("Notre Dame Fighting Irish", "TBD", "18", "", 0, 0, season_type=3,
+                        notes="College Football Playoff Quarterfinal at the Goodyear "
+                              "Cotton Bowl Classic"), "2027-01-01", played=False),
+    ]
+    early = score_football(pd.DataFrame(rows), today=date(2026, 11, 29)).set_index("team")
+    assert early.loc["Notre Dame Fighting Irish", "playoff_app"] == 0
+    assert early.loc["Notre Dame Fighting Irish", "playoff_byes"] == 0
+    rows[1] = _dated(_fb_game("Indiana Hoosiers", "Ohio State Buckeyes", "5", "5", 13, 10,
+                              notes="Big Ten Championship"), "2026-12-05")
+    later = score_football(pd.DataFrame(rows), today=date(2026, 12, 7)).set_index("team")
+    assert later.loc["Notre Dame Fighting Irish", "playoff_app"] == 1
+    assert later.loc["Notre Dame Fighting Irish", "playoff_byes"] == 1

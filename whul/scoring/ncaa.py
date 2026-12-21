@@ -504,8 +504,8 @@ def football_game_points(games: pd.DataFrame) -> pd.Series:
             + win * flag("is_playoff") * w["playoff_wins"])
 
 
-def scheduled_playoff(schedule: pd.DataFrame,
-                      eligible: set[str] | None = None) -> pd.DataFrame:
+def scheduled_playoff(schedule: pd.DataFrame, eligible: set[str] | None = None,
+                      today: date | None = None) -> pd.DataFrame:
     """Every playoff game each team is in, played or still to come.
 
     The berth and the bye are the field's, and the field is set the day the
@@ -514,6 +514,13 @@ def scheduled_playoff(schedule: pd.DataFrame,
     berth and bye were paid on New Year's Day, a fortnight after a first-round
     team's -- for being seeded higher. Baseball pays a bye once the field is
     set; so does this.
+
+    A game still to come counts only once the regular season -- championship
+    weekend included -- has nothing left to play, which is when the field is
+    named. A day rewritten later reads today's feed with the future blanked,
+    and the quarterfinal is in it: without this, the twenty-ninth of November
+    rescored in December would pay Notre Dame a berth a week before there was
+    a bracket.
 
     One row per team per game, in the columns ``_bracket_byes`` reads. A side
     the feed has not filled in yet is nobody.
@@ -530,9 +537,19 @@ def scheduled_playoff(schedule: pd.DataFrame,
         "home_conference": resolve_str(schedule, ["home_conference"]).fillna(""),
         "away_conference": resolve_str(schedule, ["away_conference"]).fillna(""),
         "bracket_round": resolve_num(schedule, ["bracket_round"], default=float("nan")),
+        "played": (resolve_num(schedule, ["home_score"], default=float("nan")).notna()
+                   & resolve_num(schedule, ["away_score"], default=float("nan")).notna()),
+        "game_date": resolve_str(schedule, list(DATE_COLUMNS)),
     })
+    if "completed" in schedule.columns:
+        rows["played"] &= schedule["completed"].fillna(False).astype(bool).to_numpy()
+    days = pd.to_datetime(rows["game_date"], errors="coerce", utc=True).dt.tz_localize(None)
+    ahead = ~rows["played"] & (days >= pd.Timestamp(today or date.today()))
+    regular_left = set(rows.loc[ahead & (rows["season_type"] == SEASON_TYPE_REGULAR),
+                                "season"])
     rows = rows[(rows["season_type"] == SEASON_TYPE_POST)
-                & _matches(rows["notes"], FB_PLAYOFF_PATTERN)]
+                & _matches(rows["notes"], FB_PLAYOFF_PATTERN)
+                & (rows["played"] | ~rows["season"].isin(regular_left))]
     sides = pd.concat([
         pd.DataFrame({"season": rows["season"], "team": rows[f"{side}_team"],
                       "conference": rows[f"{side}_conference"], "notes": rows["notes"],
@@ -594,7 +611,7 @@ def score_football(
                                 for s, t in zip(summary["season"], summary["team"])]
     # The berth and the byes from the bracket as it stands, its games to come
     # as well as those played: both are paid once the field is set.
-    bracket = scheduled_playoff(schedule, eligible)
+    bracket = scheduled_playoff(schedule, eligible, today)
     berths = set(zip(bracket["season"].astype(int), bracket["team"].astype(str)))
     summary["playoff_app"] = [int((int(s), str(t)) in berths)
                               for s, t in zip(summary["season"], summary["team"])]
