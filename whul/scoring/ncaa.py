@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -332,6 +333,117 @@ def _split_conference_title(summary: pd.DataFrame, pool: float,
     return (is_champ.astype(float) * pool / ties.where(ties > 0, 1)).fillna(0.0)
 
 
+def regular_season_records(schedule: pd.DataFrame,
+                           today: date | None = None) -> pd.DataFrame:
+    """Each team's record in its conference's regular season, and whether that
+    season is over.
+
+    The football regular-season title is the top of these standings, so they
+    hold what a conference's own standings hold and nothing else:
+
+    * **Regular-season games only.** Bowls and the playoff are not in it, and
+      neither is the conference championship game. ESPN files that one as a
+      regular-season conference game, so it was counted: its winner went 9-1
+      where its season was 8-1, an extra win that could break a tie the season
+      had left standing, and its loser took an extra loss.
+    * **The conferences the feed gives, not the league's override.** Notre Dame
+      is scored as ACC for its conference wins, but it is not in the ACC's
+      standings and the ACC's games against it are not ACC games.
+
+    Over (``settled``) once no regular-season conference game of that
+    conference is still to be played -- not once the whole season is, which
+    held every title until the national championship in January. A game with
+    no result and a date gone by is one the feed will never supply, as
+    ``settled_seasons`` has it.
+
+    Read off the fixture list, so an unplayed game is in it: a frame of results
+    alone would look finished in September.
+    """
+    columns = ["season", "conference", "team", "conf_wins", "conf_losses", "settled"]
+    if schedule is None or schedule.empty:
+        return pd.DataFrame(columns=columns)
+    rows = pd.DataFrame({
+        "season": resolve_num(schedule, ["season"], required=True).astype(int),
+        "season_type": resolve_num(schedule, ["season_type"], default=SEASON_TYPE_REGULAR),
+        "notes": resolve_str(schedule, ["notes", "notes_headline"]).fillna(""),
+        "home_team": resolve_str(schedule, ["home_team"], required=True),
+        "away_team": resolve_str(schedule, ["away_team"], required=True),
+        "home_conference": resolve_str(schedule, ["home_conference"]).fillna(""),
+        "away_conference": resolve_str(schedule, ["away_conference"]).fillna(""),
+        "home_score": resolve_num(schedule, ["home_score"], default=float("nan")),
+        "away_score": resolve_num(schedule, ["away_score"], default=float("nan")),
+        "game_date": resolve_str(schedule, list(DATE_COLUMNS)),
+        "completed": (schedule["completed"].fillna(False).astype(bool).to_numpy()
+                      if "completed" in schedule.columns else True),
+    })
+    if "game_id" in schedule.columns:
+        ids = schedule["game_id"].astype(str)
+        rows = rows[~(ids.duplicated() & (ids != "") & (ids != "nan")).to_numpy()]
+    conference = rows["home_conference"].astype(str)
+    rows = rows[(rows["season_type"] == SEASON_TYPE_REGULAR)
+                & (conference != "") & (conference == rows["away_conference"].astype(str))
+                & ~_matches(rows["notes"], FB_TITLE_PATTERN)]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+
+    played = rows["home_score"].notna() & rows["away_score"].notna() & rows["completed"]
+    days = pd.to_datetime(rows["game_date"], errors="coerce", utc=True).dt.tz_localize(None)
+    ahead = ~played & (days >= pd.Timestamp(today or date.today()))
+    open_still = set(zip(rows.loc[ahead, "season"], rows.loc[ahead, "home_conference"]))
+
+    results = rows[played]
+    sides = []
+    for side, other in (("home", "away"), ("away", "home")):
+        sides.append(pd.DataFrame({
+            "season": results["season"], "conference": results["home_conference"],
+            "team": results[f"{side}_team"],
+            "won": results[f"{side}_score"] > results[f"{other}_score"],
+            "lost": results[f"{side}_score"] < results[f"{other}_score"],
+        }))
+    # Every team on the fixture list, so one yet to win a game is in the table.
+    teams = pd.concat([
+        rows[["season", "home_conference", side]].set_axis(
+            ["season", "conference", "team"], axis=1)
+        for side in ("home_team", "away_team")]).drop_duplicates()
+    table = teams.merge(
+        pd.concat(sides).groupby(["season", "conference", "team"], as_index=False)
+        .agg(conf_wins=("won", "sum"), conf_losses=("lost", "sum")),
+        on=["season", "conference", "team"], how="left").fillna(
+            {"conf_wins": 0, "conf_losses": 0})
+    table["settled"] = [(s, c) not in open_still
+                        for s, c in zip(table["season"], table["conference"])]
+    return table[columns].reset_index(drop=True)
+
+
+def regular_season_titles(records: pd.DataFrame, pool: float) -> dict[tuple[int, str], float]:
+    """``{(season, team): points}`` for the regular-season title.
+
+    The top of each settled conference's table: most conference wins, then
+    fewest losses among them, as the table reads -- not a win rate, which would
+    reward a short schedule. A tie the table leaves is shared, the pool split
+    evenly, rather than broken by rules this does not know: sharing a title won
+    outright costs the winner half a pool, picking the wrong team costs it the
+    lot. Nobody leads a table with no wins, and a team that is never eligible
+    (``NO_CONFERENCE_TITLE``) is left out after the top is found, so the title
+    stays unwon rather than passing to whoever finished behind it.
+    """
+    if records is None or records.empty:
+        return {}
+    out: dict[tuple[int, str], float] = {}
+    for (season, _), table in records[records["settled"].astype(bool)].groupby(
+            ["season", "conference"]):
+        wins = table["conf_wins"].astype(float)
+        losses = table["conf_losses"].astype(float)
+        top = wins == wins.max()
+        top &= losses == losses[top].min()
+        top &= wins > 0
+        top &= ~table["team"].isin(NO_CONFERENCE_TITLE)
+        holders = table.loc[top, "team"]
+        for team in holders:
+            out[(int(season), str(team))] = pool / len(holders)
+    return out
+
+
 class MissingConference(ValueError):
     """Completed games arrived with no conference on any of them.
 
@@ -392,10 +504,79 @@ def football_game_points(games: pd.DataFrame) -> pd.Series:
             + win * flag("is_playoff") * w["playoff_wins"])
 
 
+def scheduled_playoff(schedule: pd.DataFrame, eligible: set[str] | None = None,
+                      today: date | None = None) -> pd.DataFrame:
+    """Every playoff game each team is in, played or still to come.
+
+    The berth and the bye are the field's, and the field is set the day the
+    bracket is announced: the feed lists Notre Dame against "TBD" in its
+    quarterfinal from that day. Read only off the games played, a top seed's
+    berth and bye were paid on New Year's Day, a fortnight after a first-round
+    team's -- for being seeded higher. Baseball pays a bye once the field is
+    set; so does this.
+
+    A game still to come counts only once the regular season -- championship
+    weekend included -- has nothing left to play, which is when the field is
+    named. A day rewritten later reads today's feed with the future blanked,
+    and the quarterfinal is in it: without this, the twenty-ninth of November
+    rescored in December would pay Notre Dame a berth a week before there was
+    a bracket.
+
+    One row per team per game, in the columns ``_bracket_byes`` reads. A side
+    the feed has not filled in yet is nobody.
+    """
+    columns = ["season", "team", "conference", "notes", "bracket_round", "is_playoff"]
+    if schedule is None or schedule.empty:
+        return pd.DataFrame(columns=columns)
+    rows = pd.DataFrame({
+        "season": resolve_num(schedule, ["season"], required=True).astype(int),
+        "season_type": resolve_num(schedule, ["season_type"], default=SEASON_TYPE_REGULAR),
+        "notes": resolve_str(schedule, ["notes", "notes_headline"]).fillna(""),
+        "home_team": resolve_str(schedule, ["home_team"], required=True),
+        "away_team": resolve_str(schedule, ["away_team"], required=True),
+        "home_conference": resolve_str(schedule, ["home_conference"]).fillna(""),
+        "away_conference": resolve_str(schedule, ["away_conference"]).fillna(""),
+        "bracket_round": resolve_num(schedule, ["bracket_round"], default=float("nan")),
+        "played": (resolve_num(schedule, ["home_score"], default=float("nan")).notna()
+                   & resolve_num(schedule, ["away_score"], default=float("nan")).notna()),
+        "game_date": resolve_str(schedule, list(DATE_COLUMNS)),
+    })
+    if "completed" in schedule.columns:
+        rows["played"] &= schedule["completed"].fillna(False).astype(bool).to_numpy()
+    days = pd.to_datetime(rows["game_date"], errors="coerce", utc=True).dt.tz_localize(None)
+    ahead = ~rows["played"] & (days >= pd.Timestamp(today or date.today()))
+    regular_left = set(rows.loc[ahead & (rows["season_type"] == SEASON_TYPE_REGULAR),
+                                "season"])
+    rows = rows[(rows["season_type"] == SEASON_TYPE_POST)
+                & _matches(rows["notes"], FB_PLAYOFF_PATTERN)
+                & (rows["played"] | ~rows["season"].isin(regular_left))]
+    sides = pd.concat([
+        pd.DataFrame({"season": rows["season"], "team": rows[f"{side}_team"],
+                      "conference": rows[f"{side}_conference"], "notes": rows["notes"],
+                      "bracket_round": rows["bracket_round"], "is_playoff": True})
+        for side in ("home", "away")], ignore_index=True)
+    team = sides["team"].fillna("").astype(str).str.strip()
+    sides = sides[(team != "") & (team.str.upper() != "TBD")]
+    if eligible:
+        sides = sides[sides["team"].isin(eligible)]
+    return sides[columns].reset_index(drop=True)
+
+
 def score_football(
-    schedule: pd.DataFrame, eligible: set[str] | None = None
+    schedule: pd.DataFrame, eligible: set[str] | None = None,
+    conference_games: pd.DataFrame | None = None, today: date | None = None,
 ) -> pd.DataFrame:
-    """NCAAF team scoring."""
+    """NCAAF team scoring.
+
+    ``conference_games`` is the whole of each conference whose regular-season
+    title is to be decided, as a fixture list. Without it the schedule is taken
+    to be the whole division, as a benchmark's is. The live feed is only the
+    rostered teams' own schedules, so a rostered team alone in its conference
+    tops a table of one: it passes the conferences it has read, and an empty
+    frame where it has read none -- which decides no title.
+
+    ``today`` is the day being scored, for a day rewritten later.
+    """
     games = football_games(schedule, eligible)
     if games.empty:
         return pd.DataFrame()
@@ -414,7 +595,6 @@ def score_football(
                 "conf_games": int(g["is_conf_game"].sum()),
                 "point_diff": float(g["margin"].sum()),
                 "conf_title_win": int((g["is_win"] & g["is_conf_title"]).sum()),
-                "playoff_app": int(g["is_playoff"].any()),
                 "playoff_wins": int((g["is_win"] & g["is_playoff"]).sum()),
             }
         ),
@@ -423,11 +603,21 @@ def score_football(
     if summary.empty:
         return summary
 
-    summary["pts_reg_champ"] = _split_conference_title(
-        summary, FB_REG_CHAMP_POOL, settled_seasons(schedule))
+    titles = regular_season_titles(
+        regular_season_records(
+            schedule if conference_games is None else conference_games, today),
+        FB_REG_CHAMP_POOL)
+    summary["pts_reg_champ"] = [titles.get((int(s), str(t)), 0.0)
+                                for s, t in zip(summary["season"], summary["team"])]
+    # The berth and the byes from the bracket as it stands, its games to come
+    # as well as those played: both are paid once the field is set.
+    bracket = scheduled_playoff(schedule, eligible, today)
+    berths = set(zip(bracket["season"].astype(int), bracket["team"].astype(str)))
+    summary["playoff_app"] = [int((int(s), str(t)) in berths)
+                              for s, t in zip(summary["season"], summary["team"])]
     # The twelve-team playoff's top four seeds skip its first round, and are
     # paid it as a playoff win.
-    summary["playoff_byes"] = _bracket_byes(summary, games, "NCAAF", "is_playoff")
+    summary["playoff_byes"] = _bracket_byes(summary, bracket, "NCAAF", "is_playoff")
     summary["total_points"] = (
         sum(summary[c] * w for c, w in FB_WEIGHTS.items()) + summary["pts_reg_champ"]
         + summary["playoff_byes"] * FB_WEIGHTS["playoff_wins"]

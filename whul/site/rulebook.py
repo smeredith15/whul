@@ -540,8 +540,14 @@ def _ncaaf_teams() -> Rules:
         + [item("Finishing top of the conference in the regular season",
                 ncaa.FB_REG_CHAMP_POOL, " shared among co-champions")],
         [
-            "A playoff first-round bye is paid as a playoff win, as though the "
-            "team had played the round and won it.",
+            "The regular-season title is the best record in regular-season "
+            "conference games -- most wins, then fewest losses -- and is paid "
+            "once the conference's regular season is over. The conference "
+            "championship game is not part of it, and Notre Dame, scored as "
+            "ACC for its conference wins, is not in the ACC's standings.",
+            "A playoff berth is paid once the field is set, and a first-round "
+            "bye with it, as a playoff win -- as though the team had played the "
+            "round and won it.",
         ],
     )
 

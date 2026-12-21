@@ -689,18 +689,49 @@ def _ncaa_live(key: str, category: str):
         from whul import brackets
         from whul.sources import espn
 
+        held: dict = {}
+
         def load(seasons, names):
             rows = espn.load_rostered_schedules(key, seasons, names)
+            if category == "NCAAF":
+                # The whole of each rostered team's conference, for its
+                # regular-season title: the rostered teams alone are not the
+                # table. Read here, beside the pull, and handed to the scorer
+                # rather than added to the rows, which are the rostered teams'
+                # games and are kept as such night after night.
+                try:
+                    held["conferences"] = espn.conference_seasons(key, rows, names)
+                except Exception as exc:  # noqa: BLE001 -- no title, said so
+                    print(f"  {key}: the conferences could not be read "
+                          f"({type(exc).__name__}); no regular-season title is "
+                          f"decided tonight", flush=True)
+                    held["conferences"] = pd.DataFrame()
             # A bracket whose notes do not name its rounds is worked out from
             # its games, so a bye there is still paid. Costs nothing where the
             # notes say.
             return brackets.place_rounds(
                 key, rows, lambda season: brackets.espn_schedules(key, season))
 
-        return (
-            load,
-            _ncaa_score(category),
-        )
+        if category != "NCAAF":
+            return load, _ncaa_score(category)
+
+        def score(raw, as_of=None):
+            from whul.ingest import _up_to
+            from whul.scoring.ncaa import score_football
+
+            eligible = set(raw["home_team"]) | set(raw["away_team"])
+            # Never the rows themselves: they are the rostered teams', and a
+            # team alone in its conference would top a table of one. Nothing
+            # read is an empty table, which decides nothing.
+            conferences = held.get("conferences")
+            if conferences is None:
+                conferences = pd.DataFrame()
+            if as_of is not None and not conferences.empty:
+                conferences = _up_to(conferences, as_of)
+            return score_football(raw, eligible, conference_games=conferences,
+                                  today=as_of)
+
+        return load, score
 
     return build
 
