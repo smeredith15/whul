@@ -1016,3 +1016,30 @@ def test_a_bracket_is_not_seen_on_a_day_before_it_was_announced():
     later = score_football(pd.DataFrame(rows), today=date(2026, 12, 7)).set_index("team")
     assert later.loc["Notre Dame Fighting Irish", "playoff_app"] == 1
     assert later.loc["Notre Dame Fighting Irish", "playoff_byes"] == 1
+
+
+def test_a_postseason_rematch_is_not_a_conference_win():
+    """Conference wins are the regular season's and the title game's. A bowl or
+    playoff game between two members is not a conference game."""
+    import pandas as pd
+
+    from whul.scoring.ncaa import score_football
+
+    rows = [
+        _fb_game("Georgia Bulldogs", "Kentucky Wildcats", "8", "8", 30, 13),
+        _fb_game("Alabama Crimson Tide", "Georgia Bulldogs", "8", "8", 41, 24,
+                 notes="SEC Championship"),
+        _fb_game("Georgia Bulldogs", "Alabama Crimson Tide", "8", "8", 33, 18,
+                 season_type=3, notes="College Football Playoff National Championship"),
+        _fb_game("Ohio State Buckeyes", "Oregon Ducks", "5", "5", 41, 21, season_type=3,
+                 notes="College Football Playoff Quarterfinal at the Rose Bowl Game"),
+    ]
+    out = score_football(pd.DataFrame(rows)).set_index("team")
+    assert (out.loc["Georgia Bulldogs", "conf_wins"],
+            out.loc["Georgia Bulldogs", "conf_games"]) == (1, 2)
+    assert (out.loc["Alabama Crimson Tide", "conf_wins"],
+            out.loc["Alabama Crimson Tide", "conf_games"]) == (1, 1)
+    assert out.loc["Ohio State Buckeyes", "conf_wins"] == 0
+    # Still a playoff win, and still a big one at the postseason's bar.
+    assert out.loc["Ohio State Buckeyes", "playoff_wins"] == 1
+    assert out.loc["Ohio State Buckeyes", "big_wins"] == 1

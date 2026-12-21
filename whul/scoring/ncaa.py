@@ -486,6 +486,12 @@ def football_games(
     games["is_conf_title"] = ((games["is_post"] | games["is_conf_game"])
                               & ~games["is_playoff"]
                               & _matches(games["notes"], FB_TITLE_PATTERN))
+    # A conference win is a regular-season conference game or the conference
+    # championship -- not any game two members happen to play. Georgia's 2021
+    # national championship over Alabama and Ohio State's 2024 Rose Bowl over
+    # Oregon were each paid as a conference win, a bowl or a playoff rematch
+    # being two teams of one conference (December 2026).
+    games["is_conf_game"] = games["is_conf_game"] & (games["is_reg"] | games["is_conf_title"])
     return games
 
 
