@@ -267,7 +267,16 @@ def test_both_ncaa_sources_score_the_same_rows_the_same_way():
     _, historical = SOURCES["ncaaf"].build()
     _, live = SOURCES["ncaaf"].live()
     # One scorer, two feeds: a season must not be worth more from one of them.
-    assert historical(games).equals(live(games))
+    # Save the regular-season title, on purpose: a benchmark's rows are the
+    # whole division, the live rows only the rostered teams', so live decides
+    # it on the conference its loader read beside the pull -- here none, so
+    # nobody -- and never on the rows.
+    a, b = historical(games), live(games)
+    assert a.loc[a["team"] == "Alabama", "pts_reg_champ"].item() == 6.0
+    assert (b["pts_reg_champ"] == 0).all()
+    a["total_points"] -= a["pts_reg_champ"]
+    a["pts_reg_champ"] = 0.0
+    assert a.equals(b)
 
 
 # --- a pull that comes back short --------------------------------------------

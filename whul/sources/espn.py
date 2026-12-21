@@ -616,6 +616,11 @@ def load_team_schedule(league: str, team_id: str, season: int,
               flush=True)
         post = {}
     merge(post)
+    return pd.DataFrame(_schedule_rows(events, season))
+
+
+def _schedule_rows(events: list[dict], season: int) -> list[dict]:
+    """A team schedule's events in the shape the scorers read."""
     rows: list[dict] = []
     for event in events:
         competition = (event.get("competitions") or [{}])[0]
@@ -657,7 +662,107 @@ def load_team_schedule(league: str, team_id: str, season: int,
                 if isinstance(n, dict) and n.get("headline")
             ) or str(event.get("name", "")),
         })
-    return pd.DataFrame(rows)
+    return rows
+
+
+def conference_seasons(league: str, rows: pd.DataFrame, names: list[str],
+                       verbose: bool = True) -> pd.DataFrame:
+    """The whole regular season of each rostered team's conference, once that
+    team's own is over.
+
+    The live feed is the rostered teams' own schedules, and a conference's
+    regular-season title is the top of a table the rest of the conference is
+    in: judged on the rostered teams alone, a team that is the only one drafted
+    from its conference tops a table of one. So once a rostered team has no
+    regular-season conference game left, every team in its conference is read
+    -- one request each for the regular season, kept once that team's own
+    conference games are all played, so the first night costs about sixty
+    requests and the rest nothing.
+
+    Conference games here are games between two teams the season's standings
+    put in the same conference, so the table is the conference's own: Notre
+    Dame is not in the ACC's.
+
+    Nothing is raised. A conference that cannot be read whole is left out and
+    said so, and a conference left out decides no title -- withheld, to be
+    paid on a night the read works, rather than awarded on half a table.
+    """
+    from whul.scoring.ncaa import regular_season_records
+
+    out = []
+    if rows is None or rows.empty or not names:
+        return pd.DataFrame()
+    wanted = {_match_key(n) for n in names}
+    for season in sorted({int(s) for s in rows["season"].dropna()}):
+        mine = rows[rows["season"].astype(int) == season]
+        done = regular_season_records(mine)
+        done = done[done["settled"].astype(bool)
+                    & done["team"].map(lambda t: _match_key(t) in wanted)]
+        if done.empty:
+            continue
+        ids: dict[str, str] = {}
+        for side in ("home", "away"):
+            for name, team_id in zip(mine[f"{side}_team"], mine.get(f"{side}_team_id", [])):
+                if str(team_id) not in ("", "nan"):
+                    ids[str(name)] = str(team_id)
+        try:
+            division_teams(league, season)
+        except Exception as exc:  # noqa: BLE001 -- said, and no title decided
+            if verbose:
+                print(f"  {league} {season}: the standings could not be read "
+                      f"({type(exc).__name__}), so no regular-season title is "
+                      f"decided tonight", flush=True)
+            continue
+        grouping = DIVISION_CONFERENCES.get((league, season)) or {}
+        groups = {grouping.get(ids.get(t, "")) for t in done["team"]} - {None, ""}
+        for group in sorted(groups):
+            members = {t for t, g in grouping.items() if g == group}
+            frames, failed = [], []
+            for team_id in sorted(members):
+                try:
+                    frames.append(_regular_season_of(league, team_id, season,
+                                                     members, str(group)))
+                except Exception:  # noqa: BLE001 -- counted below
+                    failed.append(team_id)
+            if failed or not frames:
+                if verbose:
+                    print(f"  {league} {season}: conference {group}: {len(failed)} of "
+                          f"{len(members)} schedules could not be read, so its "
+                          f"regular-season title waits for a night they can",
+                          flush=True)
+                continue
+            out.append(pd.concat(frames, ignore_index=True))
+    if not out:
+        return pd.DataFrame()
+    both = pd.concat(out, ignore_index=True)
+    return both.drop_duplicates(subset=["game_id"]).reset_index(drop=True)
+
+
+def _regular_season_of(league: str, team_id: str, season: int,
+                       members: set[str], group: str) -> pd.DataFrame:
+    """One team's regular season, with its games against ``members`` -- the
+    conference ``group`` -- marked as conference games. Kept once every one of
+    those has been played."""
+    from whul.scoring.ncaa import FB_TITLE_PATTERN
+    kept = CACHE / f"{league}/conference-season/{season}/{team_id}.json"
+    if kept.exists():
+        return pd.DataFrame(json.loads(kept.read_text()))
+    sport, path = LEAGUE_PATHS[league]
+    payload = _get(f"{BASE}/{sport}/{path}/teams/{team_id}/schedule",
+                   {"season": season, "seasontype": 2})
+    rows = pd.DataFrame(_schedule_rows(list(payload.get("events", [])), season))
+    if rows.empty:
+        return rows
+    rows = rows[rows["season_type"] == 2].reset_index(drop=True)
+    for side in ("home", "away"):
+        inside = rows[f"{side}_team_id"].astype(str).isin(members)
+        rows[f"{side}_conference"] = [group if i else "" for i in inside]
+    league_games = ((rows["home_conference"] != "") & (rows["away_conference"] != "")
+                    & ~rows["notes"].str.contains(FB_TITLE_PATTERN, case=False, na=False))
+    if bool(rows.loc[league_games, "completed"].all()):
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(json.dumps(rows.to_dict("records")))
+    return rows
 
 
 #: Where a college team's conference actually lives.

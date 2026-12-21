@@ -4,6 +4,8 @@ All five NCAA categories are team slots only, so these exercise results-based
 scoring with no box scores anywhere. Expected values come from the R scripts.
 """
 
+from datetime import date
+
 import pandas as pd
 import pytest
 
@@ -336,8 +338,9 @@ def test_the_override_moves_the_opponents_view_too():
 
 
 def test_notre_dame_never_wins_the_conference():
-    """Scored as a member, they could top the table on a technicality and take
-    a title they are not eligible for."""
+    """Scored as a member for its conference wins, but not in the ACC's
+    standings: the regular-season title is the conference's own table, and the
+    ACC's games against Notre Dame are not ACC games (December 2026)."""
     import pandas as pd
 
     from whul.scoring.ncaa import score_football
@@ -350,11 +353,12 @@ def test_notre_dame_never_wins_the_conference():
     scored = score_football(pd.DataFrame(rows))
     by_team = scored.set_index("team")
     assert by_team.loc["Notre Dame Fighting Irish", "pts_reg_champ"] == 0.0
-    # They still played, and still lead the table on conference wins. The
-    # title is simply unwon -- excluded after the maximum is taken, so it is
-    # not handed down to whoever finished behind them.
+    # Their two wins still pay as conference wins...
     assert by_team.loc["Notre Dame Fighting Irish", "conf_wins"] == 2
-    assert by_team.loc["Miami Hurricanes", "pts_reg_champ"] == 0.0
+    # ...and the ACC's table is the ACC's: Miami's 1-0 against Duke tops it,
+    # the loss to Notre Dame not being an ACC game.
+    assert by_team.loc["Miami Hurricanes", "pts_reg_champ"] == 6.0
+    assert by_team.loc["Duke Blue Devils", "pts_reg_champ"] == 0.0
 
 
 def test_a_team_with_no_exemplar_in_the_frame_is_left_alone():
@@ -812,3 +816,176 @@ def test_the_womens_basketball_invitational_is_not_a_conference_tournament():
     ]), "NCAAW").set_index("team")
     assert out.loc["A", "conf_tourney_wins"] == 0 and out.loc["A", "conf_tourney_champ"] == 0
     assert out.loc["A", "mm_appearance"] == 0
+
+
+def _dated(game, day, played=True):
+    row = dict(game, game_date=day)
+    if not played:
+        row.update(home_score=None, away_score=None, completed=False)
+    return row
+
+
+def test_the_title_game_is_not_in_the_regular_season_record():
+    """ESPN files a conference championship as a regular-season conference
+    game, and it was counted: its winner broke a tie the season had left, and
+    its loser took a loss. The regular-season title is the regular season's.
+    """
+    import pandas as pd
+
+    from whul.scoring.ncaa import score_football
+
+    rows = [
+        _fb_game("Georgia Bulldogs", "Texas Longhorns", "8", "8", 20, 27),
+        _fb_game("Georgia Bulldogs", "Alabama Crimson Tide", "8", "8", 30, 10),
+        _fb_game("Texas Longhorns", "Alabama Crimson Tide", "8", "8", 10, 17),
+        # 1-1 each in the season; Georgia wins the SEC Championship.
+        _fb_game("Georgia Bulldogs", "Texas Longhorns", "8", "8", 28, 7,
+                 notes="SEC Championship"),
+    ]
+    by_team = score_football(pd.DataFrame(rows)).set_index("team")
+    # Still a conference title, and still a win and a conference win...
+    assert by_team.loc["Georgia Bulldogs", "conf_title_win"] == 1
+    assert by_team.loc["Georgia Bulldogs", "conf_wins"] == 2
+    # ...but the season ended in a three-way tie, and the pool is shared.
+    for team in ("Georgia Bulldogs", "Texas Longhorns", "Alabama Crimson Tide"):
+        assert by_team.loc[team, "pts_reg_champ"] == pytest.approx(2.0)
+
+
+def test_the_title_is_paid_when_the_conference_season_ends_not_in_january():
+    """It was held until every game in the season was played, the bowls and
+    the national championship among them."""
+    import pandas as pd
+
+    from whul.scoring.ncaa import score_football
+
+    rows = [
+        _dated(_fb_game("Indiana Hoosiers", "Ohio State Buckeyes", "5", "5", 24, 20),
+               "2026-11-28"),
+        _dated(_fb_game("Indiana Hoosiers", "Ohio State Buckeyes", "5", "5", 0, 0,
+                        notes="Big Ten Championship"), "2026-12-05", played=False),
+        _dated(_fb_game("Indiana Hoosiers", "BYU Cougars", "5", "4", 0, 0, season_type=3,
+                        notes="College Football Playoff First Round Game"),
+               "2026-12-19", played=False),
+    ]
+    out = score_football(pd.DataFrame(rows), today=date(2026, 12, 1)).set_index("team")
+    assert out.loc["Indiana Hoosiers", "pts_reg_champ"] == 6.0
+
+    # A conference game still to come holds it.
+    rows.append(_dated(_fb_game("Ohio State Buckeyes", "Michigan Wolverines", "5", "5",
+                                0, 0), "2026-12-12", played=False))
+    out = score_football(pd.DataFrame(rows), today=date(2026, 12, 1)).set_index("team")
+    assert out.loc["Indiana Hoosiers", "pts_reg_champ"] == 0.0
+
+
+def test_a_rostered_team_alone_in_its_conference_takes_no_title_on_its_own():
+    """The live feed is the rostered teams' own schedules. Judged on that, a
+    team that is the only one rostered from its conference tops a table of
+    one. The live loader passes the whole conference, or nothing."""
+    import pandas as pd
+
+    from whul.scoring.ncaa import score_football
+
+    rostered = pd.DataFrame([
+        _dated(_fb_game("Miami Hurricanes", "Duke Blue Devils", "1", "1", 21, 20),
+               "2026-11-28"),
+    ])
+    # Nothing read of the conference: no title, however it looks.
+    out = score_football(rostered, conference_games=pd.DataFrame(),
+                         today=date(2026, 12, 1)).set_index("team")
+    assert out.loc["Miami Hurricanes", "pts_reg_champ"] == 0.0
+    # The conference read whole: Virginia went 2-0 and Miami 1-1.
+    whole = pd.DataFrame([
+        _dated(_fb_game("Miami Hurricanes", "Duke Blue Devils", "1", "1", 21, 20),
+               "2026-11-28"),
+        _dated(_fb_game("Virginia Cavaliers", "Miami Hurricanes", "1", "1", 17, 14),
+               "2026-11-21"),
+        _dated(_fb_game("Virginia Cavaliers", "Duke Blue Devils", "1", "1", 31, 3),
+               "2026-11-14"),
+    ])
+    out = score_football(rostered, conference_games=whole,
+                         today=date(2026, 12, 1)).set_index("team")
+    assert out.loc["Miami Hurricanes", "pts_reg_champ"] == 0.0
+    # Had Miami won at Virginia, it is 2-0 and the title is its own.
+    whole.loc[1, ["home_score", "away_score"]] = [10, 14]
+    out = score_football(rostered, conference_games=whole,
+                         today=date(2026, 12, 1)).set_index("team")
+    assert out.loc["Miami Hurricanes", "pts_reg_champ"] == 6.0
+
+
+def test_the_berth_and_the_bye_are_paid_once_the_field_is_set():
+    """A top seed's quarterfinal is on the feed against "TBD" from the day the
+    bracket is announced. Paid then, as baseball pays its byes, rather than on
+    New Year's Day for being seeded higher."""
+    import pandas as pd
+
+    from whul.scoring.ncaa import FB_WEIGHTS, score_football
+
+    rows = [
+        _dated(_fb_game("Notre Dame Fighting Irish", "Navy Midshipmen", "18", "151", 35, 10),
+               "2026-11-28"),
+        _dated(_fb_game("Indiana Hoosiers", "Purdue Boilermakers", "5", "5", 40, 7),
+               "2026-11-28"),
+        _dated(_fb_game("Notre Dame Fighting Irish", "TBD", "18", "", 0, 0, season_type=3,
+                        notes="College Football Playoff Quarterfinal at the Goodyear "
+                              "Cotton Bowl Classic"), "2027-01-01", played=False),
+        _dated(_fb_game("Indiana Hoosiers", "BYU Cougars", "5", "4", 0, 0, season_type=3,
+                        notes="College Football Playoff First Round Game"),
+               "2026-12-19", played=False),
+    ]
+    out = score_football(pd.DataFrame(rows), today=date(2026, 12, 8)).set_index("team")
+    nd, iu = out.loc["Notre Dame Fighting Irish"], out.loc["Indiana Hoosiers"]
+    assert (nd["playoff_app"], nd["playoff_byes"], nd["playoff_wins"]) == (1, 1, 0)
+    assert (iu["playoff_app"], iu["playoff_byes"]) == (1, 0)
+    assert "TBD" not in out.index
+    # Paid: the berth, and the bye at a playoff win's weight.
+    without = score_football(pd.DataFrame(rows[:2]),
+                             today=date(2026, 12, 8)).set_index("team")
+    gained = nd["total_points"] - without.loc["Notre Dame Fighting Irish", "total_points"]
+    assert gained == pytest.approx(FB_WEIGHTS["playoff_app"] + FB_WEIGHTS["playoff_wins"])
+    # A bowl is not the playoff.
+    rows.append(_dated(_fb_game("Purdue Boilermakers", "Pittsburgh Panthers", "5", "1",
+                                0, 0, season_type=3, notes="Wasabi Fenway Bowl"),
+                       "2026-12-26", played=False))
+    out = score_football(pd.DataFrame(rows), today=date(2026, 12, 8)).set_index("team")
+    assert out.loc["Purdue Boilermakers", "playoff_app"] == 0
+
+
+def test_the_live_scorer_judges_the_title_on_the_conference_and_the_day(monkeypatch):
+    """Nightly, the title is decided on the conference the loader read beside
+    the pull, cut to the day being scored -- never on the rostered rows, and
+    never on a day before the conference's last game."""
+    import pandas as pd
+
+    from whul import benchmark_sources as bs
+    from whul import brackets
+    from whul.sources import espn
+
+    rostered = pd.DataFrame([
+        _dated(_fb_game("Miami Hurricanes", "Duke Blue Devils", "1", "1", 21, 20),
+               "2026-11-28"),
+    ])
+    whole = pd.DataFrame([
+        _dated(_fb_game("Miami Hurricanes", "Duke Blue Devils", "acc", "acc", 21, 20),
+               "2026-11-28"),
+        _dated(_fb_game("Virginia Cavaliers", "Duke Blue Devils", "acc", "acc", 3, 31),
+               "2026-11-14"),
+    ])
+    monkeypatch.setattr(espn, "load_rostered_schedules", lambda *a, **k: rostered.copy())
+    monkeypatch.setattr(espn, "conference_seasons", lambda *a, **k: whole.copy())
+    monkeypatch.setattr(brackets, "place_rounds", lambda key, rows, _: rows)
+
+    load, score = bs._ncaa_live("ncaaf", "NCAAF")()
+    raw = load([2026], ["Miami Hurricanes"])
+    out = score(raw, as_of=date(2026, 12, 1)).set_index("team")
+    # Miami 1-0, Duke 1-1, Virginia 0-1: Miami's, on the conference's table.
+    assert out.loc["Miami Hurricanes", "pts_reg_champ"] == 6.0
+    # On the twentieth of November Miami's last game was still to come.
+    out = score(raw, as_of=date(2026, 11, 20)).set_index("team")
+    assert out.loc["Miami Hurricanes", "pts_reg_champ"] == 0.0
+
+    # Nothing read of the conference decides nothing.
+    monkeypatch.setattr(espn, "conference_seasons", lambda *a, **k: pd.DataFrame())
+    load, score = bs._ncaa_live("ncaaf", "NCAAF")()
+    raw = load([2026], ["Miami Hurricanes"])
+    assert score(raw, as_of=date(2026, 12, 1)).set_index("team").loc[
+        "Miami Hurricanes", "pts_reg_champ"] == 0.0

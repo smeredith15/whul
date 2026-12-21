@@ -1914,3 +1914,88 @@ def test_a_team_schedule_dates_a_late_game_on_its_eastern_day(monkeypatch):
     row = espn.load_team_schedule("ncaam", "2250", 2027).iloc[0]
     assert row["game_date"] == "2026-11-11"
     assert row["start"] == "2026-11-12T03:30Z"
+
+
+def _cfb_event(event_id, day, home, away, home_score=None, away_score=None, notes=""):
+    """A team-schedule event, with ids as ESPN gives them."""
+    done = home_score is not None
+
+    def side(where, team, score):
+        return {"homeAway": where, "team": {"id": team[0], "displayName": team[1]},
+                **({"score": {"value": score}} if done else {})}
+
+    return {"id": event_id, "date": f"{day}T17:00Z", "seasonType": {"id": 2},
+            "competitions": [{
+                "status": {"type": {"completed": done}},
+                "competitors": [side("home", home, home_score), side("away", away, away_score)],
+                "notes": [{"headline": notes}] if notes else []}]}
+
+
+def test_a_rostered_teams_whole_conference_is_read_once_its_season_is_over(
+        monkeypatch, tmp_path):
+    """The live feed is the rostered teams' schedules; the regular-season title
+    is a table the whole conference is in. So once the rostered team's
+    conference games are played, every member's regular season is read, and
+    kept once that member's own are all played."""
+    import pandas as pd
+
+    miami, duke, uva, nd = ("1", "Miami Hurricanes"), ("2", "Duke Blue Devils"), \
+        ("3", "Virginia Cavaliers"), ("9", "Notre Dame Fighting Irish")
+    season = {
+        "1": [_cfb_event("a", "2026-11-28", miami, duke, 21, 20),
+              _cfb_event("b", "2026-11-21", uva, miami, 17, 14),
+              _cfb_event("n", "2026-10-10", miami, nd, 10, 30),
+              _cfb_event("t", "2026-12-05", miami, uva, notes="ACC Championship")],
+        "2": [_cfb_event("a", "2026-11-28", miami, duke, 21, 20),
+              _cfb_event("c", "2026-11-14", uva, duke, 31, 3)],
+        "3": [_cfb_event("b", "2026-11-21", uva, miami, 17, 14),
+              _cfb_event("c", "2026-11-14", uva, duke, 31, 3),
+              _cfb_event("t", "2026-12-05", miami, uva, notes="ACC Championship")],
+    }
+    asked = []
+
+    def fake_get(url, params, cache_key=None):
+        asked.append(url)
+        team = url.rstrip("/").split("/")[-2]
+        return {"events": season[team]}
+
+    monkeypatch.setattr(espn, "CACHE", tmp_path)
+    monkeypatch.setattr(espn, "_get", fake_get)
+    monkeypatch.setattr(espn, "division_teams", lambda league, s: (
+        espn.DIVISION_CONFERENCES.__setitem__(
+            (league, s), {"1": "acc", "2": "acc", "3": "acc", "9": "ind"}) or ({}, "standings")))
+
+    rostered = pd.DataFrame(espn._schedule_rows(season["1"], 2026))
+    for side in ("home", "away"):
+        rostered[f"{side}_conference"] = rostered[f"{side}_team_id"].map(
+            {"1": "1", "2": "1", "3": "1", "9": "18"})
+    got = espn.conference_seasons("ncaaf", rostered, ["Miami Hurricanes"], verbose=False)
+    # The three members, their regular seasons, Notre Dame's game not the ACC's.
+    assert set(got["game_id"]) == {"a", "b", "c", "n", "t"}
+    acc = got[(got["home_conference"] != "") & (got["away_conference"] != "")]
+    assert set(acc["game_id"]) == {"a", "b", "c", "t"}
+
+    from whul.scoring.ncaa import regular_season_titles, regular_season_records
+
+    titles = regular_season_titles(
+        regular_season_records(got, today=date(2026, 12, 1)), 6.0)
+    assert titles == {(2026, "Virginia Cavaliers"): 6.0}
+
+    # Each member's season was finished, so it is kept and not asked again.
+    asked.clear()
+    espn.conference_seasons("ncaaf", rostered, ["Miami Hurricanes"], verbose=False)
+    assert asked == []
+
+
+def test_no_conference_is_read_while_the_rostered_teams_season_goes_on(monkeypatch, tmp_path):
+    import pandas as pd
+
+    miami, duke = ("1", "Miami Hurricanes"), ("2", "Duke Blue Devils")
+    monkeypatch.setattr(espn, "CACHE", tmp_path)
+    monkeypatch.setattr(espn, "_get", lambda *a, **k: pytest.fail("asked ESPN"))
+    rostered = pd.DataFrame(espn._schedule_rows(
+        [_cfb_event("a", "2026-11-28", miami, duke)], 2026))
+    rostered["home_conference"] = rostered["away_conference"] = "1"
+    rostered["game_date"] = "2099-11-28"
+    assert espn.conference_seasons("ncaaf", rostered, ["Miami Hurricanes"],
+                                   verbose=False).empty
